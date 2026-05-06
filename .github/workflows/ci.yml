@@ -1,0 +1,146 @@
+name: DevSecOps CI/CD Pipeline with PR Comments
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+jobs:
+  security-checks:
+    runs-on: ubuntu-latest
+
+    permissions:
+      pull-requests: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install bandit pytest
+
+      - name: Run Bandit SAST
+        run: bandit -r flaskr/ -ll -f json -o bandit-report.json || true
+
+      - name: Run Trivy SCA
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: trivy-report.json
+          severity: CRITICAL,HIGH
+
+      - name: Start Flask app
+        run: |
+          sleep 10
+          flask --app flaskr run --host=0.0.0.0 --port=5000 &
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Run ZAP baseline scan
+        run: |
+          mkdir -p zap-reports
+          docker run --rm \
+            -v $(pwd)/zap-reports:/zap/wrk:rw \
+            --add-host=host.docker.internal:host-gateway \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://host.docker.internal:5000 \
+            -J zap-report.json \
+            || echo "ZAP scan completed"
+
+      - name: Comment PR with security findings
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require('fs');
+            let comment = '## Security Scan Results\n\n';
+
+            // Trivy results
+            if (fs.existsSync('trivy-report.json')) {
+              const trivyData = JSON.parse(fs.readFileSync('trivy-report.json', 'utf8'));
+              const vulns = [];
+
+              trivyData.Results.forEach(result => {
+                if (result.Vulnerabilities) {
+                  result.Vulnerabilities.forEach(v => {
+                    vulns.push({
+                      severity: v.Severity,
+                      package: result.Target,
+                      vulnId: v.VulnerabilityID,
+                      title: v.Title,
+                      fixedVersion: v.FixedVersion
+                    });
+                  });
+                }
+              });
+
+              if (vulns.length > 0) {
+                comment += '### Dependency Vulnerabilities (Trivy)\n\n';
+                comment += '| Severity | Package | Vulnerability | Fixed Version |\n';
+                comment += '|----------|---------|---------------|---------------|\n';
+
+                vulns.forEach(v => {
+                  comment += `| ${v.severity} | ${v.package} | ${v.vulnId} - ${v.title} | ${v.fixedVersion || 'N/A'} |\n`;
+                });
+
+                comment += '\n';
+              } else {
+                comment += '**No HIGH/CRITICAL vulnerabilities found in dependencies**\n\n';
+              }
+            }
+
+            // ZAP results
+            if (fs.existsSync('zap-reports/zap-report.json')) {
+              const zapData = JSON.parse(fs.readFileSync('zap-reports/zap-report.json', 'utf8'));
+
+              const highAlerts = [];
+              const mediumAlerts = [];
+
+              if (zapData.site && zapData.site[0] && zapData.site[0].alerts) {
+                zapData.site[0].alerts.forEach(alert => {
+                  if (alert.risk === 'High') highAlerts.push(alert);
+                  if (alert.risk === 'Medium') mediumAlerts.push(alert);
+                });
+              }
+
+              comment += '### DAST Findings (OWASP ZAP)\n\n';
+
+              if (highAlerts.length > 0) {
+                comment += `**${highAlerts.length} HIGH risk alerts found!**\n\n`;
+              }
+
+              if (mediumAlerts.length > 0) {
+                comment += `**${mediumAlerts.length} MEDIUM risk alerts found!**\n\n`;
+              }
+
+              if (highAlerts.length === 0 && mediumAlerts.length === 0) {
+                comment += '**No HIGH/MEDIUM risk alerts found**\n\n';
+              }
+            }
+
+            comment += '### Recommendations\n\n';
+            comment += '1. CRITICAL/HIGH vulnerabilities must be fixed before merging\n';
+            comment += '2. Update vulnerable packages to versions without known CVEs\n';
+            comment += '3. Never hardcode secrets — use GitHub Secrets or vaults\n';
+            comment += '4. Consider adding security unit tests for remediated issues\n\n';
+            comment += '---\n*Scan triggered by GitHub Actions using ZAP stable*';
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
